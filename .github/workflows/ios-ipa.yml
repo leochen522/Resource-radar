@@ -1,0 +1,116 @@
+name: 构建 iOS IPA（LiveContainer 免签名侧载）
+
+# ───────────────────────────────────────────────────────────────────────────
+# 作用：在 GitHub 的 macOS 跑步机上，用 Flutter 把 app/ 这个客户端编译成
+#       「免签名 iPhone IPA」，产物可直接导入 LiveContainer 侧载运行。
+#
+# 为什么需要云端构建：仓库只有 app/android/，没有 app/ios/；而 iOS 二进制
+#       只能在带 Xcode 的 macOS 上编译。本工作流会在构建时临时补出 iOS 工程，
+#       不改动任何 Dart 业务代码。
+#
+# 怎么用：Fork 本仓库 → 加入本文件 → Actions 页面手动运行 → 下载产物 IPA。
+# ───────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "后端地址 RADAR_BASE_URL（默认官方线上站点，可改成自建服务器）"
+        required: false
+        default: "https://radar.zichuanlan.top"
+      version_name:
+        description: "版本名（写进 IPA 的 CFBundleShortVersionString）"
+        required: false
+        default: "1.16.3"
+
+permissions:
+  contents: read
+
+jobs:
+  ios-ipa:
+    # 带 Xcode 的 macOS 跑步机（Apple Silicon），编译 iOS 必需
+    runs-on: macos-latest
+    steps:
+      - name: 拉取源码（固定官方 v1.16.3，避免 Fork 默认分支漂移）
+        uses: actions/checkout@v4
+        with:
+          repository: ZiChuanLan/Resource-radar
+          ref: v1.16.3
+
+      - name: 安装 Flutter（stable，与安卓发版保持一致）
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: 打印 Flutter / Xcode 环境
+        run: |
+          flutter --version
+          xcodebuild -version
+
+      - name: 临时补出 iOS 平台工程（只加 ios/，不碰已有 Dart 代码）
+        working-directory: app
+        run: |
+          set -euo pipefail
+          # --platforms=ios 只生成 iOS 工程；--org 决定 Bundle ID = top.zichuanlan.radar
+          flutter create --org top.zichuanlan --platforms=ios .
+
+      - name: 把应用显示名改成「资源雷达」
+        working-directory: app
+        run: |
+          set -euo pipefail
+          PLIST=ios/Runner/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 资源雷达" "$PLIST" \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 资源雷达" "$PLIST"
+
+      - name: 固定 iOS 最低系统版本为 13（满足 flutter_secure_storage 等插件）
+        working-directory: app
+        run: |
+          set -euo pipefail
+          # flutter create 默认把 platform 这行注释掉，这里显式启用为 13.0；找不到就忽略
+          sed -i '' -E "s/^# *platform :ios.*/platform :ios, '13.0'/" ios/Podfile || true
+          grep -n "platform :ios" ios/Podfile || true
+
+      - name: 拉取 Dart 依赖
+        working-directory: app
+        run: flutter pub get
+
+      - name: 免签名编译 iOS Release
+        working-directory: app
+        env:
+          BASE_URL: ${{ github.event.inputs.base_url }}
+          VER: ${{ github.event.inputs.version_name }}
+        run: |
+          set -euo pipefail
+          # 用运行序号当 build number，保证每次递增
+          CODE="${{ github.run_number }}"
+          # --no-codesign：不做苹果签名，交给 LiveContainer 运行时处理
+          # release 模式是 AOT 编译，LiveContainer 无需 JIT 即可运行
+          flutter build ios --release --no-codesign \
+            --dart-define=RADAR_BASE_URL="$BASE_URL" \
+            --dart-define=APP_VERSION="$VER" \
+            --build-name "$VER" \
+            --build-number "$CODE"
+
+      - name: 打包成 IPA（Payload/Runner.app → zip 改名 .ipa）
+        working-directory: app
+        env:
+          VER: ${{ github.event.inputs.version_name }}
+        run: |
+          set -euo pipefail
+          cd build/ios/iphoneos
+          test -d Runner.app || { echo "::error::没找到 Runner.app，构建可能失败"; exit 1; }
+          rm -rf Payload
+          mkdir Payload
+          cp -R Runner.app Payload/Runner.app
+          IPA="radar-${VER}-unsigned.ipa"
+          zip -qr9 "$IPA" Payload
+          ls -lh "$IPA"
+          echo "已生成免签名 IPA：$IPA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 IPA 产物（在 Actions 运行页底部下载）
+        uses: actions/upload-artifact@v4
+        with:
+          name: radar-ios-ipa-${{ github.event.inputs.version_name }}
+          path: app/build/ios/iphoneos/*.ipa
+          retention-days: 14
